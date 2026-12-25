@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Для тебя</title>
+<meta name="claude:search" content="Анимация живого цветка из букв «для тебя»: розовый бутон распускается, вращается, рассыпается на частицы и расцветает снова. Коснитесь экрана, чтобы начать заново. ASCII flower, blooming rose.">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;height:100dvh;touch-action:manipulation}
+</style>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<canvas id="c" aria-label="Цветок из слов «для тебя». Коснитесь, чтобы начать заново"></canvas>
+<script>
+// ===== настройки: здесь можно менять =====
+const WORD = "длятебя";                       // из каких букв собран цветок
+const COLOR = [255, 24, 128];                 // основной цвет лепестков (R, G, B)
+const LAYERS = [[3,.42],[4,.60],[5,.80],[5,1.00],[6,1.18]]; // [лепестков в ряду, длина]
+// =========================================
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const glow = document.createElement('canvas'), gx = glow.getContext('2d');
+let W, H, cell, cols, rows, R, depth, light, owner, atlas, parts = null, start = performance.now();
+const SHADES = 24, chars = [...new Set(WORD)];
+let shade = [];
+
+function resize(){
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = cv.width = Math.round(cv.clientWidth * d);
+  H = cv.height = Math.round(cv.clientHeight * d);
+  R = Math.min(W * .47, H * .36);             // радиус цветка
+  cell = Math.max(5, Math.round(R / 32));
+  cols = Math.ceil(W / cell); rows = Math.ceil(H / cell);
+  depth = new Float32Array(cols * rows); light = new Float32Array(cols * rows); owner = new Int16Array(cols * rows);
+  glow.width = Math.ceil(W / 6); glow.height = Math.ceil(H / 6);
+  // заранее рисуем каждую букву во всех оттенках
+  atlas = document.createElement('canvas');
+  atlas.width = cell * SHADES; atlas.height = cell * chars.length;
+  const a = atlas.getContext('2d');
+  a.font = `bold ${cell * 1.35}px monospace`; a.textAlign = 'center'; a.textBaseline = 'middle';
+  for (let s = 0; s < SHADES; s++){
+    a.fillStyle = shade[s] = pink(s / (SHADES - 1));
+    chars.forEach((ch, i) => a.fillText(ch, s * cell + cell / 2, i * cell + cell / 2));
+  }
+  parts = null;
+}
+
+// тень → насыщенный розовый → белый блик
+function pink(l){
+  const c = COLOR.map(v => l < .7 ? v * (.15 + .85 * l / .7) : v + (255 - v) * Math.min(1, (l - .7) / .25));
+  return `rgb(${c.map(Math.round)})`;
+}
+
+const clamp = x => Math.max(0, Math.min(1, x));
+const ease = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const mix = (a, b, k) => a + (b - a) * k;
+
+// точка на лепестке: u — от центра к краю, v — поперёк (-1..1)
+function petal(layer, i, u, v, bloom){
+  const [k, len] = LAYERS[layer];
+  const phi = 2 * Math.PI * i / k + layer * .9;
+  const tilt = mix(.06 + layer * .04, .22 + layer * .27, bloom);      // наклон от вертикали
+  const a = tilt + mix(-.55, .25, bloom) * u * u;                     // изгиб
+  const width = len * .54 * Math.pow(Math.sin(Math.PI * (.04 + u * .86)), .7)
+              * mix(.6, 1, bloom);
+  const out = Math.sin(a) * u * len + .04 * layer - .08 * v * v * u;  // края загнуты чашей
+  const up  = Math.cos(a) * u * len - layer * .07 + .07 * v * v * u;
+  const side = v * width;
+  const c = Math.cos(phi), s = Math.sin(phi);
+  return [c * out - s * side, up, s * out + c * side];
+}
+
+const L = (() => { const l = [-.5, .5, .7], n = Math.hypot(...l); return l.map(x => x / n); })();
+
+function render(t){
+  const bloom = ease((t - .7) / 4.3), grow = mix(.25, 1, ease(t / 3));
+  const yaw = t * .45, pitch = 1.05;           // вращение и взгляд сверху
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const breathe = 1 + .015 * Math.sin(t * 2.2);
+  depth.fill(-1e9); light.fill(-1);
+  const project = p => {
+    const x = p[0] * cy - p[2] * sy, z = p[0] * sy + p[2] * cy;
+    return [x, p[1] * cp - z * sp, p[1] * sp + z * cp];      // экран x, y, глубина
+  };
+  const scale = R * .77 * grow * breathe, NU = 34, NV = 34;
+  LAYERS.forEach(([k], layer) => {
+    for (let i = 0; i < k; i++){
+      const pts = [];
+      for (let a = 0; a <= NU; a++)
+        for (let b = 0; b <= NV; b++)
+          pts.push(project(petal(layer, i, a / NU, b / NV * 2 - 1, bloom)));
+      for (let a = 0; a <= NU; a++) for (let b = 0; b <= NV; b++){
+        const n = a * (NV + 1) + b, p = pts[n];
+        const x = Math.round((W / 2 + p[0] * scale) / cell);
+        const y = Math.round((H * .48 - (p[1] - .15) * scale) / cell);
+        if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+        const id = y * cols + x;
+        if (p[2] <= depth[id]) continue;
+        const pu = pts[a < NU ? n + NV + 1 : n - NV - 1], pv = pts[b < NV ? n + 1 : n - 1];
+        const su = a < NU ? 1 : -1, sv = b < NV ? 1 : -1;
+        const U = [0,1,2].map(j => (pu[j] - p[j]) * su), V = [0,1,2].map(j => (pv[j] - p[j]) * sv);
+        let nx = U[1]*V[2] - U[2]*V[1], ny = U[2]*V[0] - U[0]*V[2], nz = U[0]*V[1] - U[1]*V[0];
+        const m = Math.hypot(nx, ny, nz) || 1; nx /= m; ny /= m; nz /= m;
+        if (nz < 0){ nx = -nx; ny = -ny; nz = -nz; }
+        const diffuse = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]);
+        let l = .46 + .62 * Math.pow(diffuse, 2.5) + Math.pow(1 - nz, 2) * .25;
+        const u = a / NU, v = Math.abs(b / NV * 2 - 1);
+        l *= .2 + .8 * Math.pow(u, .7);                                  // темнее у сердцевины
+        if (v * v + Math.pow(Math.max(0, u - .5) * 2, 2) > .92) l *= .25;                       // тёмный контур лепестка
+        depth[id] = p[2]; owner[id] = layer * 16 + i; light[id] = clamp(l);
+      }
+    }
+  });
+  // тёмная щель там, где соседний лепесток лежит выше
+  for (let y = 1; y < rows - 1; y++) for (let x = 1; x < cols - 1; x++){
+    const id = y * cols + x;
+    if (light[id] < 0) continue;
+    for (const n of [id - 1, id + 1, id - cols, id + cols])
+      if (light[n] >= 0 && owner[n] !== owner[id] && depth[n] > depth[id]){ light[id] *= .05; break; }
+  }
+  ctx.clearRect(0, 0, W, H);
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++){
+    const l = light[y * cols + x];
+    if (l < 0) continue;
+    const ch = chars.indexOf(WORD[(x + y * 3) % WORD.length]);
+    ctx.globalAlpha = .22; ctx.fillStyle = shade[Math.round(l * (SHADES - 1))];
+    ctx.fillRect(x * cell, y * cell, cell, cell); ctx.globalAlpha = 1;   // мягкая подложка под буквой
+    ctx.drawImage(atlas, Math.round(l * (SHADES - 1)) * cell, ch * cell, cell, cell,
+                  x * cell, y * cell, cell, cell);
+  }
+  if (bloom > .7){                                           // жёлтая сердцевина
+    ctx.fillStyle = `rgba(255,224,90,${(bloom - .7) / .3})`;
+    ctx.beginPath(); ctx.arc(W / 2, H * .48 - (.12 * cp - .15) * scale, cell * .7, 0, 7); ctx.fill();
+  }
+}
+
+function shatter(){
+  parts = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++){
+    const l = light[y * cols + x];
+    if (l < 0) continue;
+    const px = x * cell, py = y * cell;
+    parts.push({ x:px, y:py, l, ch:chars.indexOf(WORD[(x + y * 3) % WORD.length]),
+      vx:(px - W / 2) * .25 + (Math.random() - .3) * R * .5,
+      vy:(py - H * .48) * .25 - Math.random() * R * .25,
+      life:.6 + Math.random() * .4, phase:Math.random() * 7 });
+  }
+}
+
+function dissolve(t, dt){
+  if (!parts) shatter();
+  ctx.clearRect(0, 0, W, H);
+  const age = t - 10.6;
+  for (const p of parts){
+    p.x += p.vx * dt; p.y += (p.vy + Math.sin(age * 3 + p.phase) * R * .06) * dt;
+    const alpha = clamp(p.life * (1 - age / 3.6));
+    if (!alpha) continue;
+    ctx.globalAlpha = alpha;
+    const s = cell * (1 - age * .12);
+    ctx.drawImage(atlas, Math.round(p.l * (SHADES - 1)) * cell, p.ch * cell, cell, cell, p.x, p.y, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+let last = 0;
+function frame(now){
+  const t = ((now - start) / 1000) % 15, dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (t < 10.6){ parts = null; render(Math.max(0, t)); } else dissolve(t, dt);
+  // свечение: уменьшенная копия поверх кадра
+  gx.clearRect(0, 0, glow.width, glow.height);
+  gx.drawImage(cv, 0, 0, glow.width, glow.height);
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = .65;
+  ctx.drawImage(glow, 0, 0, W, H);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  requestAnimationFrame(frame);
+}
+
+const tg = window.Telegram?.WebApp;          // запуск внутри Telegram
+if (tg){
+  tg.ready(); tg.expand();
+  if (tg.isVersionAtLeast('8.0') && /android|ios/.test(tg.platform)) tg.requestFullscreen();
+  if (tg.isVersionAtLeast('6.1')){ tg.setHeaderColor('#000000'); tg.setBackgroundColor('#000000'); }
+}
+addEventListener('resize', resize);
+cv.addEventListener('click', () => { start = performance.now(); parts = null; });
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
